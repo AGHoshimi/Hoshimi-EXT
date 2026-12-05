@@ -1,0 +1,8 @@
+/dist/
+/build/
+/.vs/
+*.user
+*.suo
+*.log
+*.dmp
+*.jsonl
