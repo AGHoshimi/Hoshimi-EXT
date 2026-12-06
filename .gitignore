@@ -6,3 +6,4 @@
 *.log
 *.dmp
 *.jsonl
+/docs

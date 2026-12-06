@@ -55,6 +55,7 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $nativeBuild 'HoshimiExt.dll') -Destination $outputDirectory -Force
     Copy-Item -LiteralPath (Join-Path $nativeBuild 'HoshimiExtHost.exe') -Destination $outputDirectory -Force
+    Copy-Item -LiteralPath (Join-Path $repository 'THIRD_PARTY_NOTICES.txt') -Destination $outputDirectory -Force
     Get-Item -LiteralPath (Join-Path $outputDirectory 'HoshimiExt.dll'), (Join-Path $outputDirectory 'HoshimiExtHost.exe') |
         Select-Object FullName, Length
 }

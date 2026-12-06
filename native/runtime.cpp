@@ -1,5 +1,8 @@
 #include "hoshimi_ext.h"
 #include "hoshimi_ext_wire.h"
+#include "capture.h"
+#include "lua_hook.h"
+#include "native_logs.h"
 
 #include <Windows.h>
 #include <array>
@@ -13,14 +16,26 @@ using namespace hoshimi::wire;
 constexpr DWORD kWriteTimeoutMs = 2000;
 constexpr wchar_t kPipePrefix[] = L"\\\\.\\pipe\\HoshimiEXT-";
 
+enum class EventType { Diagnostic, LuaError, NativeLog };
+
 struct Event {
     uint64_t sequence;
     uint64_t utc_filetime;
     int64_t qpc;
     DWORD thread_id;
     uint32_t length;
-    char text[kTextLimit];
+    char text[kLuaErrorLimit];
+    EventType type;
+    uint64_t original_length;
+    int status;
+    int error_type;
+    uintptr_t lua_state;
+    uintptr_t caller;
+    hoshimi::NativeLogSource native_source;
+    bool truncated;
+    bool collector_probe;
 };
+static_assert(kNativeLogLimit <= kLuaErrorLimit);
 
 struct Runtime {
     SRWLOCK queue_lock = SRWLOCK_INIT;
@@ -35,6 +50,7 @@ struct Runtime {
     HANDLE stop = nullptr;
     HANDLE queued = nullptr;
     HANDLE worker = nullptr;
+    bool probed = false;
 };
 
 Runtime runtime;
@@ -136,6 +152,80 @@ std::string Quote(const char* text, uint32_t length) {
     return result + '"';
 }
 
+// Keep arbitrary Lua string bytes lossless when the copied prefix is not valid UTF-8.
+std::string Base64(const char* text, uint32_t length) {
+    constexpr char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string output;
+    for (uint32_t offset = 0; offset < length; offset += 3) {
+        const auto a = static_cast<unsigned char>(text[offset]);
+        const auto b = offset + 1 < length ? static_cast<unsigned char>(text[offset + 1]) : 0;
+        const auto c = offset + 2 < length ? static_cast<unsigned char>(text[offset + 2]) : 0;
+        output += digits[a >> 2];
+        output += digits[((a & 3) << 4) | (b >> 4)];
+        output += offset + 1 < length ? digits[((b & 15) << 2) | (c >> 6)] : '=';
+        output += offset + 2 < length ? digits[c & 63] : '=';
+    }
+    return output;
+}
+
+// Serialize error metadata on the worker; a non-string Lua object is never coerced for logging.
+std::string LuaPayload(const Event& event) {
+    const bool utf8 = event.length == 0 || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        event.text, static_cast<int>(event.length), nullptr, 0) != 0;
+    const auto encoded = utf8 ? std::string() : Base64(event.text, event.length);
+    return ",\"lua_status\":" + std::to_string(event.status) +
+        ",\"error_type\":" + std::to_string(event.error_type) +
+        ",\"lua_state\":" + std::to_string(event.lua_state) +
+        ",\"caller_address\":" + std::to_string(event.caller) +
+        ",\"original_length\":" + std::to_string(event.original_length) +
+        ",\"copied_length\":" + std::to_string(event.length) +
+        ",\"truncated\":" + (event.original_length > event.length ? "true" : "false") +
+        ",\"text\":" + (event.error_type == 4 && utf8 ? Quote(event.text, event.length) : "null") +
+        ",\"bytes_base64\":" + (event.error_type == 4 && !utf8 ? Quote(encoded.data(),
+            static_cast<uint32_t>(encoded.size())) : "null");
+}
+
+// Decode copied Windows output on the worker and retain undecodable prefixes as Base64.
+std::string NativePayload(const Event& event) {
+    const bool wide = event.native_source == hoshimi::NativeLogSource::DebugWide;
+    std::wstring decoded;
+    bool valid = true;
+    if (wide) {
+        decoded.resize(event.length / sizeof(wchar_t));
+        std::memcpy(decoded.data(), event.text, event.length);
+    } else {
+        const int length = MultiByteToWideChar(hoshimi::NativeLogCodePage(), MB_ERR_INVALID_CHARS,
+            event.text, static_cast<int>(event.length), nullptr, 0);
+        valid = length != 0;
+        if (valid) {
+            decoded.resize(static_cast<size_t>(length));
+            valid = MultiByteToWideChar(hoshimi::NativeLogCodePage(), MB_ERR_INVALID_CHARS,
+                event.text, static_cast<int>(event.length), decoded.data(), length) == length;
+        }
+    }
+    std::string text;
+    if (valid) {
+        const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, decoded.data(),
+            static_cast<int>(decoded.size()), nullptr, 0, nullptr, nullptr);
+        valid = length != 0;
+        if (valid) {
+            text.resize(static_cast<size_t>(length));
+            valid = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, decoded.data(),
+                static_cast<int>(decoded.size()), text.data(), length, nullptr, nullptr) == length;
+        }
+    }
+    const auto encoded = valid ? std::string() : Base64(event.text, event.length);
+    return ",\"source\":\"" + std::string(wide ? "OutputDebugStringW" : "OutputDebugStringA") +
+        "\",\"origin\":\"" + std::string(event.collector_probe ? "collector_probe" : "target") +
+        "\",\"encoding\":\"" + std::string(wide ? "utf-16le" : "windows-ansi") +
+        "\",\"code_page\":" + std::to_string(wide ? 1200 : hoshimi::NativeLogCodePage()) +
+        ",\"caller_address\":" + std::to_string(event.caller) +
+        ",\"copied_length\":" + std::to_string(event.length) +
+        ",\"truncated\":" + (event.truncated ? "true" : "false") +
+        ",\"text\":" + (valid ? Quote(text.data(), static_cast<uint32_t>(text.size())) : "null") +
+        ",\"bytes_base64\":" + (valid ? "null" : Quote(encoded.data(), static_cast<uint32_t>(encoded.size())));
+}
+
 // Produce the current queue state without exposing mutable native memory to the controller.
 std::string Status() {
     AcquireSRWLockShared(&runtime.queue_lock);
@@ -147,7 +237,9 @@ std::string Status() {
         ",\"queued\":" + std::to_string(count) + ",\"last_sequence\":" + std::to_string(sequence) +
         ",\"dropped_total\":" + std::to_string(InterlockedCompareExchange64(&runtime.dropped, 0, 0)) +
         ",\"queue_capacity\":" + std::to_string(kCapacity) +
-        ",\"text_limit_bytes\":" + std::to_string(kTextLimit) + "}";
+        ",\"text_limit_bytes\":" + std::to_string(kTextLimit) +
+        ",\"lua_error_limit_bytes\":" + std::to_string(kLuaErrorLimit) +
+        ",\"native_log_limit_bytes\":" + std::to_string(kNativeLogLimit) + "}";
 }
 
 // Take one accepted event, resetting the notification only when the queue is empty.
@@ -170,11 +262,14 @@ bool Pop(Event& event) {
 bool Drain(uint32_t limit) {
     Event event{};
     for (uint32_t index = 0; index < limit && Pop(event); ++index) {
-        const auto payload = "{\"type\":\"diagnostic\",\"sequence\":" + std::to_string(event.sequence) +
+        const bool lua_error = event.type == EventType::LuaError;
+        const bool native_log = event.type == EventType::NativeLog;
+        const auto payload = "{\"type\":\"" + std::string(lua_error ? "lua_error" : native_log ? "native_log" : "diagnostic") +
+            "\",\"sequence\":" + std::to_string(event.sequence) +
             ",\"utc_filetime\":" + std::to_string(event.utc_filetime) +
             ",\"qpc\":" + std::to_string(event.qpc) +
             ",\"thread_id\":" + std::to_string(event.thread_id) +
-            ",\"text\":" + Quote(event.text, event.length) +
+            (lua_error ? LuaPayload(event) : native_log ? NativePayload(event) : ",\"text\":" + Quote(event.text, event.length)) +
             ",\"dropped_total\":" + std::to_string(InterlockedCompareExchange64(&runtime.dropped, 0, 0)) + "}";
         if (!Send(kEvent, 0, payload)) {
             return false;
@@ -192,7 +287,12 @@ bool HandleCommand(const Header& header) {
     switch (header.kind) {
     case kStart:
         SetEnabled(true);
-        break;
+        if (!Send(kReply, header.request_id, Status())) { return false; }
+        if (!runtime.probed && hoshimi::NativeLogHooksInstalled()) {
+            runtime.probed = true;
+            hoshimi::ProbeNativeLogHooks();
+        }
+        return true;
     case kStop:
         SetEnabled(false);
         if (!Drain(kCapacity)) {
@@ -213,7 +313,11 @@ bool Run(HANDLE read_completed) {
     QueryPerformanceFrequency(&frequency);
     if (!Send(kHello, 0, "{\"abi_version\":1,\"pid\":" + std::to_string(GetCurrentProcessId()) +
         ",\"qpc_frequency\":" + std::to_string(frequency.QuadPart) +
-        ",\"capabilities\":[\"diagnostic.text\",\"collection.control\"],\"game_adapter\":null}")) {
+        ",\"capabilities\":[\"diagnostic.text\",\"collection.control\"" +
+        std::string(hoshimi::LuaHookInstalled() ? ",\"lua.error\"" : "") +
+        std::string(hoshimi::NativeLogHooksInstalled() ? ",\"native.debug_output\",\"native.debug_output.self_check\"" : "") +
+        "],\"game_adapter\":" + hoshimi::LuaAdapterJson() +
+        ",\"native_log_adapter\":" + hoshimi::NativeLogAdapterJson() + "}")) {
         return false;
     }
     Header header{};
@@ -300,15 +404,8 @@ void CloseResources() {
     if (runtime.queued != nullptr) { CloseHandle(runtime.queued); runtime.queued = nullptr; }
 }
 
-} // namespace
-
-// Keep C ABI and wire version separate so transport and exports can evolve independently.
-uint32_t HoshimiExtGetAbiVersion(void) {
-    return 1;
-}
-
 // The caller must serialize lifecycle calls and provide a readable, terminated local pipe name.
-uint32_t HoshimiExtInitialize(const wchar_t* pipe_name) {
+uint32_t Initialize(const wchar_t* pipe_name, bool install_lua) {
     if (pipe_name == nullptr) {
         return ERROR_INVALID_PARAMETER;
     }
@@ -362,6 +459,20 @@ uint32_t HoshimiExtInitialize(const wchar_t* pipe_name) {
         InterlockedExchange(&runtime.initialized, 0);
         return error;
     }
+    if (install_lua) {
+        const DWORD error = hoshimi::InstallLuaHook();
+        if (error != ERROR_SUCCESS) {
+            CloseResources();
+            InterlockedExchange(&runtime.initialized, 0);
+            return error;
+        }
+        const DWORD native_error = hoshimi::InstallNativeLogHooks();
+        if (native_error != ERROR_SUCCESS) {
+            CloseResources();
+            InterlockedExchange(&runtime.initialized, 0);
+            return native_error;
+        }
+    }
     runtime.worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (runtime.worker == nullptr) {
         const DWORD error = GetLastError();
@@ -372,17 +483,10 @@ uint32_t HoshimiExtInitialize(const wchar_t* pipe_name) {
     return ERROR_SUCCESS;
 }
 
-// This is a normal-thread observation entry, not a VEH or fatal-exception-safe callback.
-uint32_t HoshimiExtCaptureText(const char* text, uint32_t length) {
-    if (text == nullptr || length == 0 || length > kTextLimit) {
-        return ERROR_INVALID_PARAMETER;
-    }
-    if (!IsEnabled()) {
-        return ERROR_NOT_READY;
-    }
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, static_cast<int>(length), nullptr, 0) == 0) {
-        return ERROR_NO_UNICODE_TRANSLATION;
-    }
+// Admit all event types under one lock so stop drains every previously accepted event.
+uint32_t Enqueue(const char* text, uint32_t length, EventType type, uint64_t original_length,
+    int status, int error_type, uintptr_t lua_state, uintptr_t caller,
+    hoshimi::NativeLogSource source = hoshimi::NativeLogSource::DebugAnsi, bool truncated = false, bool collector_probe = false) {
     if (!TryAcquireSRWLockExclusive(&runtime.queue_lock)) {
         InterlockedIncrement64(&runtime.dropped);
         return ERROR_RETRY;
@@ -403,7 +507,16 @@ uint32_t HoshimiExtCaptureText(const char* text, uint32_t length) {
             event.qpc = counter.QuadPart;
             event.thread_id = GetCurrentThreadId();
             event.length = length;
-            std::memcpy(event.text, text, length);
+            if (length != 0) { std::memcpy(event.text, text, length); }
+            event.type = type;
+            event.original_length = original_length;
+            event.status = status;
+            event.error_type = error_type;
+            event.lua_state = lua_state;
+            event.caller = caller;
+            event.native_source = source;
+            event.truncated = truncated;
+            event.collector_probe = collector_probe;
             ++runtime.count;
             SetEvent(runtime.queued);
             result = ERROR_SUCCESS;
@@ -411,6 +524,55 @@ uint32_t HoshimiExtCaptureText(const char* text, uint32_t length) {
     }
     ReleaseSRWLockExclusive(&runtime.queue_lock);
     return result;
+}
+
+} // namespace
+
+namespace hoshimi {
+
+// Skip all Lua inspection once collection is disabled or its worker has stopped.
+bool CollectionEnabled() {
+    return IsEnabled();
+}
+
+// Keep only the bounded prefix and original byte count; serialization runs on the worker.
+void CaptureLuaError(const char* message, size_t length, int status, int error_type,
+    uintptr_t state, uintptr_t caller) {
+    const auto copied = static_cast<uint32_t>(length < kLuaErrorLimit ? length : kLuaErrorLimit);
+    Enqueue(message, copied, EventType::LuaError, length, status, error_type, state, caller);
+}
+
+// Native hooks have already bounded the byte count and do not perform encoding conversions.
+void CaptureNativeOutput(const char* message, uint32_t length, NativeLogSource source,
+    bool truncated, uintptr_t caller, bool collector_probe) {
+    Enqueue(message, length, EventType::NativeLog, 0, 0, 0, 0, caller, source, truncated, collector_probe);
+}
+
+} // namespace hoshimi
+
+// Keep C ABI and wire version separate so transport and exports can evolve independently.
+uint32_t HoshimiExtGetAbiVersion(void) {
+    return 1;
+}
+
+// The generic development ABI initializes transport without loading or modifying a Lua module.
+uint32_t HoshimiExtInitialize(const wchar_t* pipe_name) {
+    return Initialize(pipe_name, false);
+}
+
+// This signature is suitable for a remote thread whose argument is an allocated UTF-16 pipe name.
+uint32_t __stdcall HoshimiExtAttach(void* pipe_name) {
+    return Initialize(static_cast<const wchar_t*>(pipe_name), true);
+}
+
+// This is a normal-thread observation entry, not a VEH or fatal-exception-safe callback.
+uint32_t HoshimiExtCaptureText(const char* text, uint32_t length) {
+    if (text == nullptr || length == 0 || length > kTextLimit) { return ERROR_INVALID_PARAMETER; }
+    if (!IsEnabled()) { return ERROR_NOT_READY; }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, static_cast<int>(length), nullptr, 0) == 0) {
+        return ERROR_NO_UNICODE_TRANSLATION;
+    }
+    return Enqueue(text, length, EventType::Diagnostic, length, 0, 0, 0, 0);
 }
 
 // A timeout retains live resources, and the caller may retry shutdown without unloading the DLL.
@@ -429,4 +591,9 @@ uint32_t HoshimiExtShutdown(void) {
     }
     CloseResources();
     return ERROR_SUCCESS;
+}
+
+// Keep the OS thread entry signature explicit without exporting a general remote call facility.
+uint32_t __stdcall HoshimiExtShutdownThread(void*) {
+    return HoshimiExtShutdown();
 }

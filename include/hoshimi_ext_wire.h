@@ -15,6 +15,8 @@ inline constexpr uint16_t kError = 7;
 inline constexpr uint32_t kMaxPayload = 8192;
 inline constexpr uint32_t kCapacity = 256;
 inline constexpr uint32_t kTextLimit = 768;
+inline constexpr uint32_t kLuaErrorLimit = 1024;
+inline constexpr uint32_t kNativeLogLimit = 1024;
 
 struct Header {
     uint32_t size;
