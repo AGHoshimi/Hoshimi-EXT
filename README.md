@@ -1,7 +1,7 @@
 # Hoshimi-EXT
 
 > **TL;DR（一句话简介）**  
-> 这是深空之眼 Windows x64 客户端原生扩展（Native Extension）的独立 C++ 工程。  
+> 这是 Windows x64 客户端原生扩展（Native Extension）的独立 C++ 工程。  
 > 核心产物是 `HoshimiExt.dll`，负责注入游戏进程、截获关键 Lua 运行时错误、拦截 Windows 原生调试输出，并配合启动端保存 Unity 引擎原始日志。
 
 > [!NOTE]
